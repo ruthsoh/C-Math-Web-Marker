@@ -1,0 +1,10 @@
+streamlit>=1.37
+psycopg[binary,pool]
+httpx
+pillow
+numpy
+pymupdf
+pandas
+openpyxl
+pwdlib[argon2]
+google-genai
