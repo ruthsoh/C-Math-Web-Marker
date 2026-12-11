@@ -70,6 +70,12 @@ def prep_upload(raw: bytes, filename: str) -> list[bytes]:
 
     raise UserError(f"{filename}: Unsupported file format. Please upload JPG, PNG or PDF.")
 
+def qlabel(q):
+    s = f"Q{q.get('question', '')}"
+    for k in ("part", "subpart"):
+        if q.get(k):
+            s += f"({q[k]})"
+    return s
 
 def repair_json(t: str) -> str:
     """Close strings/brackets of truncated model output (stack based)."""
@@ -172,12 +178,14 @@ def valid_box(b):
     return isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b) and b[2] > b[0] and b[3] > b[1]
 
 def finalise(scheme, out, grays=None) -> dict:
-    """Deterministic marking arithmetic: clamp awards to the scheme, apply penalties, total up."""
     got = {key_of(a): a for a in (out.get("answers") or []) if isinstance(a, dict)}
-    res, total, possible = [], 0.0, 0.0
+    res, total, possible, missing = [], 0.0, 0.0, []
     for e in scheme["questions"]:
         a = got.get(key_of(e)) or {}
-        comps_in = {(c.get("type"), int(num(c.get("index"), -1))): c for c in (a.get("components") or []) if isinstance(c, dict)}
+        if not str(a.get("student_answer") or "").strip():
+            missing.append(qlabel(e)); continue            # not detected -> left out
+        comps_in = {(c.get("type"), int(num(c.get("index"), -1))): c
+                    for c in (a.get("components") or []) if isinstance(c, dict)}
         comps, qtot, qmax = [], 0.0, 0.0
         for t in ("M", "A", "Penalty"):
             for i, m in enumerate(e["marks"][t]):
@@ -189,20 +197,18 @@ def finalise(scheme, out, grays=None) -> dict:
                 if box and grays: box = snap_box(grays[pg], box)
                 if t != "Penalty": qmax += m["value"]
                 qtot += awarded
-                comps.append({"type": t, "index": i, "max": m["value"], "awarded": awarded, "evidence": m["evidence"],
-                              "reason": str(c.get("reason") or ""), "box": box})
+                comps.append({"type": t, "index": i, "max": m["value"], "awarded": awarded,
+                              "evidence": m["evidence"], "reason": str(c.get("reason") or ""),
+                              "box": box, "page": pg})
         qtot = max(0.0, qtot)
-        # a penalty only bites on an answer that earned something
-        status = "answered" if a and str(a.get("student_answer") or "").strip() else "blank"
-        if status == "blank": qtot = 0.0
         total += qtot; possible += qmax
         res.append({"key": key_of(e), "question": e["question"], "part": e["part"], "subpart": e["subpart"],
-                    "status": status, "student_answer": str(a.get("student_answer") or ""),
+                    "status": "answered", "student_answer": str(a.get("student_answer") or ""),
                     "total": qtot, "possible": qmax, "components": comps,
                     "student_label": str(a.get("student_label") or ""), "pages": a.get("pages") or [],
                     "match_confidence": a.get("match_confidence") or "high",
                     "needs_review": bool(a.get("needs_review")), "review_note": str(a.get("review_note") or "")})
-    return {"total": total, "possible": possible, "questions": res}
+    return {"total": total, "possible": possible, "questions": res, "not_detected": missing}
 
 def _openrouter(system, text, images, model, max_tokens):
     global _ki
@@ -317,7 +323,7 @@ def grade_group(session_id, scheme, name, group, model):
         sql("INSERT INTO marking_statistics (statistic_id, session_id, filename, total_marks, "
             "possible_marks, percentage) VALUES (%s,%s,%s,%s,%s,%s)",
             (str(uuid.uuid4()), session_id, name, marked["total"], marked["possible"], pct))
-        return {"filename": name, "ok": True, **marked}
+        return {"filename": name, "ok": True, "images": imgs, **marked}
     except UserError as e:
         return {"filename": name, "ok": False, "error": str(e)}
     except Exception as e:

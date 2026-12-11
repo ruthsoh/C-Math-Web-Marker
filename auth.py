@@ -62,11 +62,14 @@ def login(username, password):
 def check_session(token):
     if not token:
         return None
+    if secrets.randbelow(20) == 0:
+        cleanup_expired()
     rows = sql(
-        """SELECT s.session_id, s.tutor_id, t.username
-           FROM sessions s JOIN tutors t ON t.tutor_id = s.tutor_id
-           WHERE s.token_hash=%s AND t.is_active AND s.expires_at > %s""",
-        (_h(token), _now()))
+        """UPDATE sessions s SET expires_at=%s
+           FROM tutors t
+           WHERE t.tutor_id = s.tutor_id AND s.token_hash=%s AND t.is_active AND s.expires_at > %s
+           RETURNING s.session_id, s.tutor_id, t.username""",
+        (_now() + timedelta(hours=SESSION_EXPIRE_HOURS), _h(token), _now()))
     return dict(zip(("session_id", "tutor_id", "username"), rows[0])) if rows else None
 
 def logout(session_id):

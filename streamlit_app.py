@@ -4,41 +4,77 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
+from PIL import Image, ImageDraw
 
 import auth
 import marking
 from auth import UserError
 from camera import camera_collector
 from config import MODEL_REGISTRY
-from rendering import display_math
-
-# ----------------------------------------
-# PAGE CONFIGURATION
-# ----------------------------------------
+from marking import qlabel
+from rendering import display_math, latex_to_text, safe_cell
 
 st.set_page_config(page_title="C-Math Web Marker", page_icon="📐", layout="wide")
 
+COOKIE = "cmath_session"
+COOKIE_DAYS = 7          # the database session decides whether the cookie is still valid
+
+
 # ----------------------------------------
-# BACKEND CONNECTION
+# STAY LOGGED IN ON REFRESH (browser cookie holds the session token)
 # ----------------------------------------
 
-if "notice" in st.session_state:
-    st.warning(st.session_state.pop("notice"))
+def sync_cookie(token=None):
+    """Set (token) or clear (None) the session cookie in the browser."""
+    val, age = (token or ""), (COOKIE_DAYS * 86400 if token else 0)
+    components.html(
+        f"""<script>
+        try {{
+          const d = window.parent.document;
+          d.cookie = "{COOKIE}={val}; path=/; max-age={age}; SameSite=Strict"
+                     + (window.parent.location.protocol === "https:" ? "; Secure" : "");
+        }} catch (e) {{}}
+        </script>""", height=0)
+
+
+def restore_from_cookie():
+    """After a page refresh st.session_state is empty: pick the token up from the cookie once."""
+    if st.session_state.get("token") or st.session_state.get("_cookie_checked"):
+        return
+    st.session_state["_cookie_checked"] = True
+    tok = st.context.cookies.get(COOKIE)
+    if tok and auth.check_session(tok):
+        st.session_state["token"] = tok
+
+
+def current_user():
+    token = st.session_state.get("token")
+    if not token:
+        return None
+    user = auth.check_session(token)
+    if not user:      # logged in elsewhere, expired, or account deactivated
+        st.session_state.clear()
+        st.session_state["_cookie_checked"] = True        # do not re-adopt the stale cookie
+        st.session_state["notice"] = ("You were signed out: your account was opened in another "
+                                      "tab/device, or your session expired.")
+    return user
+
 
 # ----------------------------------------
 # LOGIN PAGE
 # ----------------------------------------
 
-
 def login_page():
     st.title("📐 C-Math Web Marker")
 
+    if st.session_state.pop("_clear_cookie", False):      # explicit logout
+        sync_cookie(None)
     if "notice" in st.session_state:
         st.warning(st.session_state.pop("notice"))
 
     page = st.radio("Select an option",
-                    ["Tutor Login", "Create Account", "Administrator Login"],
-                    horizontal=True)
+                    ["Tutor Login", "Create Account", "Administrator Login"], horizontal=True)
 
     if page == "Tutor Login":
         st.subheader("Tutor Login")
@@ -46,7 +82,6 @@ def login_page():
             username = st.text_input("Username")
             password = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Login", use_container_width=True)
-
         if submitted:
             try:
                 u = auth.login(username, password)
@@ -67,7 +102,6 @@ def login_page():
             confirm_password = st.text_input("Confirm Password", type="password")
             invitation_code = st.text_input("Tutor Invitation Code", type="password")
             submitted = st.form_submit_button("Create Account", use_container_width=True)
-
         if submitted:
             if password != confirm_password:
                 st.error("Passwords do not match.")
@@ -90,7 +124,6 @@ def admin_login_page():
         username = st.text_input("Administrator Username")
         password = st.text_input("Administrator Password", type="password")
         submitted = st.form_submit_button("Login", use_container_width=True)
-
     if submitted:
         try:
             auth.admin_login(username, password)
@@ -101,196 +134,102 @@ def admin_login_page():
             st.rerun()
 
 
+# ----------------------------------------
+# ADMIN (same logic as before, compacted)
+# ----------------------------------------
 
 def invitation_management_section():
-
     st.subheader("Invitation Code Management")
-
-    st.write(
-        "Generate invitation codes for authorised tutors."
-    )
-
-    if st.button(
-        "Generate New Invitation Code",
-        use_container_width=True
-    ):
-
-                try:
-                    code, expires = auth.generate_invitation()
-                    st.session_state.latest_invitation_code = code
-                    st.session_state.latest_invitation_expiry = expires.strftime("%Y-%m-%d %H:%M UTC")
-                except Exception as e:
-                    st.error(f"Could not generate a code ({type(e).__name__}).")
-
-    # Display the generated code.
-    code = st.session_state.get(
-        "latest_invitation_code"
-    )
-
+    st.write("Generate invitation codes for authorised tutors.")
+    if st.button("Generate New Invitation Code", use_container_width=True):
+        try:
+            code, expires = auth.generate_invitation()
+            st.session_state.latest_invitation_code = code
+            st.session_state.latest_invitation_expiry = expires.strftime("%Y-%m-%d %H:%M UTC")
+        except Exception as e:
+            st.error(f"Could not generate a code ({type(e).__name__}).")
+    code = st.session_state.get("latest_invitation_code")
     if code:
-
         st.success("Invitation code generated successfully!")
-
         st.write("**Your invitation code:**")
-
         st.code(code, language=None)
-
-        st.caption(
-            "This code expires after 7 days and can only be used once. "
-            "Share it privately with the authorised tutor."
-        )
-
-        st.write(
-            "Expiry:",
-            st.session_state.latest_invitation_expiry
-        )
-
+        st.caption("This code expires after 7 days and can only be used once. "
+                   "Share it privately with the authorised tutor.")
+        st.write("Expiry:", st.session_state.latest_invitation_expiry)
 
 
 def tutor_management_section():
-
     st.subheader("Registered Tutors")
-
     try:
-
         tutors = auth.list_tutors()
-
     except Exception as e:
-
-        st.error(
-            f"Unable to retrieve tutor accounts: {e}"
-        )
-
+        st.error(f"Unable to retrieve tutor accounts: {e}")
         return
-
     if not tutors:
-
         st.info("No tutor accounts have been registered.")
-
         return
-
-    # Display total number of registered tutors.
-    total_tutors = len(tutors)
-
-    active_tutors = sum(
-        1 for tutor in tutors
-        if tutor["is_active"]
-    )
-
-    inactive_tutors = total_tutors - active_tutors
-
-    col1, col2, col3 = st.columns(3)
-
-    col1.metric(
-        "Total Tutors",
-        total_tutors
-    )
-
-    col2.metric(
-        "Active Tutors",
-        active_tutors
-    )
-
-    col3.metric(
-        "Deactivated Tutors",
-        inactive_tutors
-    )
-
+    active = sum(1 for t in tutors if t["is_active"])
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total Tutors", len(tutors))
+    c2.metric("Active Tutors", active)
+    c3.metric("Deactivated Tutors", len(tutors) - active)
     st.divider()
-
-    # Display individual tutor accounts.
-    for tutor in tutors:
-
-        tutor_id = tutor["tutor_id"]
-        username = tutor["username"]
-        is_active = tutor["is_active"]
-        created_at = tutor["created_at"]
-
+    for t in tutors:
         with st.container(border=True):
-
             col1, col2 = st.columns([3, 1])
-
             with col1:
-
-                st.write(f"**{username}**")
-
-                st.caption(
-                    f"Tutor ID: {tutor_id}"
-                )
-
-                st.caption(
-                    f"Registered: {created_at}"
-                )
-
-                if is_active:
-
-                    st.success("Account Status: Active")
-
-                else:
-
-                    st.error("Account Status: Deactivated")
-
+                st.write(f"**{t['username']}**")
+                st.caption(f"Tutor ID: {t['tutor_id']}")
+                st.caption(f"Registered: {t['created_at']}")
+                (st.success if t["is_active"] else st.error)(
+                    "Account Status: Active" if t["is_active"] else "Account Status: Deactivated")
             with col2:
+                label = "Deactivate" if t["is_active"] else "Reactivate"
+                if st.button(label, key=f"toggle_{t['tutor_id']}"):
+                    try:
+                        auth.set_tutor_active(t["tutor_id"], not t["is_active"])
+                    except UserError as e:
+                        st.error(str(e))
+                    else:
+                        st.rerun()
 
-                if is_active:
-
-                    # Deactivate button
-                    if st.button("Deactivate", key=f"deactivate_{tutor_id}"):
-                        try:
-                            auth.set_tutor_active(tutor_id, False)
-                        except UserError as e:
-                            st.error(str(e))
-                        else:
-                            st.rerun()
-
-                else:
-
-                    # Reactivate button
-                    if st.button("Reactivate", key=f"reactivate_{tutor_id}"):
-                        try:
-                            auth.set_tutor_active(tutor_id, True)
-                        except UserError as e:
-                            st.error(str(e))
-                        else:
-                            st.rerun()
-
-# ----------------------------------------
-# MAIN APPLICATION
-# ----------------------------------------
 
 def admin_dashboard():
-
     st.title("Administrator Dashboard")
-
-    st.write(
-        "Manage tutor accounts and registration invitation codes."
-    )
-
+    st.write("Manage tutor accounts and registration invitation codes.")
     if st.button("Logout", key="admin_logout"):
         st.session_state.clear()
         st.rerun()
-
     st.divider()
-
-    # Invitation code management.
     invitation_management_section()
-
     st.divider()
-
-    # Tutor account management.
     tutor_management_section()
+
+
+# ----------------------------------------
+# TUTOR PAGES
+# ----------------------------------------
 
 @st.fragment(run_every="15s")
 def session_watchdog():
     if not auth.check_session(st.session_state.get("token")):
         st.rerun()          # full rerun -> current_user() clears state -> login page
 
+
 def logout(user):
     auth.logout(user["session_id"])      # CASCADE wipes this tutor's schemes + statistics
     st.session_state.clear()
+    st.session_state["_cookie_checked"] = True
+    st.session_state["_clear_cookie"] = True
     st.rerun()
 
+
 def main_page(user):
+    token = st.session_state["token"]
+    if st.session_state.get("_cookie_token") != token:    # write the cookie once per login
+        sync_cookie(token)
+        st.session_state["_cookie_token"] = token
+
     session_watchdog()
     st.title("📐 C-Math Web Marker")
     st.caption(f"Signed in as {user['username']}. AI marks are suggestions only.")
@@ -302,8 +241,10 @@ def main_page(user):
     model = MODEL_REGISTRY[provider][model_name]
 
     t1, t2, t3, t4 = st.tabs(["Mark Scheme", "Student Scripts", "Results & Reports", "Statistics"])
-    with t1: mark_scheme_section(user, model)
-    with t2: student_script_section(user, model)
+    with t1:
+        mark_scheme_section(user, model)
+    with t2:
+        student_script_section(user, model)
     with t3:
         if "marking_results" in st.session_state:
             display_results()
@@ -321,16 +262,15 @@ def main_page(user):
 
 def mark_scheme_section(user, model):
     st.header("1. Mark Scheme")
+    st.caption("Upload the FULL mark scheme. Scripts are then marked only on the questions "
+               "detected in them.")
 
     scheme_name = st.text_input("Mark Scheme Name", placeholder="e.g. Tutorial 1 - Vectors")
     photos = camera_collector("Take a photo of the mark scheme", "scheme")
 
     uploaded_schemes = st.file_uploader(
         "Upload Mark Scheme (drag and drop or browse)",
-        type=["pdf", "jpg", "jpeg", "png"],
-        accept_multiple_files=True,
-        key="scheme_upload",
-    )
+        type=["pdf", "jpg", "jpeg", "png"], accept_multiple_files=True, key="scheme_upload")
     if uploaded_schemes:
         st.write("Selected files:")
         for file in uploaded_schemes:
@@ -342,7 +282,7 @@ def mark_scheme_section(user, model):
             try:
                 result = marking.create_scheme(user["session_id"], scheme_name or "Untitled", model, files)
                 st.session_state.current_scheme = result
-                st.success(f"Read {len(result['questions'])} questions.")
+                st.success(f"Detected {len(result['questions'])} question(s)/part(s).")
             except UserError as e:
                 st.error(str(e))
             except Exception as e:
@@ -351,38 +291,28 @@ def mark_scheme_section(user, model):
     scheme = st.session_state.get("current_scheme")
     if scheme:
         st.subheader("Review Extracted Mark Scheme")
-        st.info("Please check the extracted answers and marking criteria before using this scheme.")
+        st.info("Please check the detected questions, answers and marks before using this scheme.")
+        st.write("Detected: " + ", ".join(qlabel(q) for q in scheme["questions"]))
 
         edited_questions = []
         for qi, question in enumerate(scheme["questions"]):
-            with st.expander(f"Question {question['question']}", expanded=True):
+            flag = " ⚠ please check" if question.get("needs_review") else ""
+            with st.expander(f"{qlabel(question)}  ·  {question.get('topic', '')}{flag}",
+                             expanded=bool(question.get("needs_review"))):
                 edited = dict(question)
+                k = f"{scheme['id']}_{qi}"
 
-                edited["answer"] = st.text_area(
-                    "Expected Answer", value=question.get("answer", ""),
-                    key=f"scheme_answer_{scheme['id']}_{qi}")
-                st.caption("Rendered Preview")
-                display_math(edited["answer"])
-
-                edited["working"] = st.text_area(
-                    "Expected Working", value=question.get("working", ""),
-                    key=f"scheme_working_{scheme['id']}_{qi}")
-                st.caption("Rendered Preview")
-                display_math(edited["working"])
-
-                edited["conditions"] = st.text_area(
-                    "Conditions", value=question.get("conditions", ""),
-                    key=f"scheme_conditions_{scheme['id']}_{qi}")
-                st.caption("Rendered Preview")
-                display_math(edited["conditions"])
+                for field, title in (("answer", "Expected Answer"), ("working", "Expected Working"),
+                                     ("conditions", "Conditions")):
+                    edited[field] = st.text_area(title, value=question.get(field, ""), key=f"scheme_{field}_{k}")
+                    st.caption("Rendered Preview")
+                    display_math(edited[field])
 
                 st.write("Marking Criteria")
-                for mark_type, components in question["marks"].items():
-                    st.write(f"**{mark_type} Marks**")
-                    for component in components:
-                        st.write(f"**{component['value']} marks**")
+                for mark_type, components_ in question["marks"].items():
+                    for component in components_:
+                        st.write(f"**{mark_type}: {component['value']:g} mark(s)**")
                         display_math(component["evidence"])
-
                 edited_questions.append(edited)
 
         if st.button("Save and Confirm Mark Scheme"):
@@ -393,7 +323,6 @@ def mark_scheme_section(user, model):
                 st.success("Mark scheme updated.")
             except UserError as e:
                 st.error(str(e))
-
 
 
 def student_script_section(user, model):
@@ -416,7 +345,7 @@ def student_script_section(user, model):
 
     st.subheader("Group files by student")
     st.caption("Files with the same student name are marked together as one script, "
-               "pages in the order shown.")
+               "pages in the order shown. Only questions detected in a script are marked.")
     sig = hashlib.md5("|".join(n for n, _ in items).encode()).hexdigest()[:8]
     df = pd.DataFrame({"File": [n for n, _ in items],
                        "Student": [Path(n).stem for n, _ in items]})
@@ -439,234 +368,146 @@ def student_script_section(user, model):
             st.success("Marking completed. See the Results & Reports tab.")
         except UserError as e:
             st.error(str(e))
-
         except Exception as e:
             st.error(f"Unexpected error: {type(e).__name__}: {e}")
 
-    # Display marking results
+
+# ----------------------------------------
+# RESULTS: script pages on the left, VLM output on the right
+# ----------------------------------------
+
+def annotate(raw, comps):
+    """Draw the boxes of the selected question on a script page (green full / orange part / red none)."""
+    im = Image.open(io.BytesIO(raw)).convert("RGB")
+    if not comps:
+        return im
+    d, (w, h) = ImageDraw.Draw(im), im.size
+    for c in comps:
+        y0, x0, y1, x1 = c["box"]
+        full = c["awarded"] >= c["max"] > 0
+        colour = "#1a9d3a" if full else ("#e08a00" if c["awarded"] > 0 else "#d62828")
+        d.rectangle([x0 / 1000 * w, y0 / 1000 * h, x1 / 1000 * w, y1 / 1000 * h],
+                    outline=colour, width=max(3, w // 300))
+    return im
 
 
 def display_results():
-
     st.header("3. Marking Results")
 
-    results = st.session_state.marking_results
-
-    for ri, result in enumerate(results):
-
+    for ri, result in enumerate(st.session_state.marking_results):
         if not result["ok"]:
-
-            st.error(
-                f"{result['filename']}: {result['error']}"
-            )
+            st.error(f"{result['filename']}: {result['error']}")
             continue
 
+        with st.expander(result["filename"], expanded=True):
+            questions = result["questions"]
+            if not questions:
+                st.warning("No questions from the mark scheme were detected in this script.")
+                continue
 
+            top = st.container()
+            left, right = st.columns(2)
 
-        with st.expander(
-            result["filename"],
-            expanded=True
-        ):
+            focus = right.selectbox(
+                "Highlight on the script", ["None"] + [qlabel(q) for q in questions], key=f"focus_{ri}")
+            focus_q = next((q for q in questions if qlabel(q) == focus), None)
 
-            total = result["total"]
-            possible = result["possible"]
+            with left:
+                st.subheader("Student script")
+                with st.container(height=800):
+                    for pi, raw in enumerate(result.get("images", [])):
+                        st.caption(f"Page {pi + 1}")
+                        comps = [c for c in (focus_q["components"] if focus_q else [])
+                                 if c.get("box") and c.get("page") == pi]
+                        st.image(annotate(raw, comps), use_container_width=True)
 
-            percentage = (
-                total / possible * 100
-                if possible > 0 else 0
-            )
+            with right:
+                st.subheader("Marking")
+                with st.container(height=800):
+                    for qi, q in enumerate(questions):
+                        st.markdown(f"#### {qlabel(q)}")
+                        st.caption(f"Detected in script as “{q['student_label'] or '?'}”"
+                                   + (f" · page(s) {', '.join(str(p) for p in q['pages'])}" if q["pages"] else ""))
+                        if q["match_confidence"] == "low":
+                            st.warning("Low confidence match to the mark scheme. Please check.")
+                        if q["needs_review"]:
+                            st.warning(q["review_note"] or "This question requires tutor review.")
 
-            col1, col2, col3 = st.columns(3)
+                        st.write("**Student answer:**")
+                        display_math(q["student_answer"])
 
-            col1.metric(
-                "Total Marks",
-                f"{total} / {possible}"
-            )
+                        for ci, c in enumerate(q["components"]):
+                            lo, hi = (c["max"], 0.0) if c["type"] == "Penalty" else (0.0, c["max"])
+                            c["awarded"] = st.number_input(
+                                f"{c['type']} mark (max {c['max']:g})",
+                                min_value=float(lo), max_value=float(hi), value=float(c["awarded"]),
+                                step=0.5, key=f"mark_{ri}_{qi}_{ci}")
+                            st.write("**Mark scheme evidence:**")
+                            display_math(c["evidence"])
+                            st.write("**Reason:**")
+                            display_math(c["reason"])
+                        q["total"] = max(0.0, sum(c["awarded"] for c in q["components"]))
+                        st.divider()
 
-            col2.metric(
-                "Percentage",
-                f"{percentage:.1f}%"
-            )
-
-            col3.metric(
-                "Questions",
-                len(result["questions"])
-            )
-
-            st.divider()
-
-            # Display individual questions
-
-            for qi, question in enumerate(
-                result["questions"]
-            ):
-
-                st.subheader(
-                    f"Question {question['question']}"
-                )
-
-                st.write("**Student Answer:**")
-                display_math(question["student_answer"])
-
-                if question["needs_review"]:
-
-                    st.warning(
-                        "This question requires tutor review."
-                    )
-
-                for ci, component in enumerate(
-                    question["components"]
-                ):
-
-                    maximum = component["max"]
-                    awarded = component["awarded"]
-
-                    if component["type"] == "Penalty":
-
-                        minimum = maximum
-                        max_value = 0.0
-
-                    else:
-
-                        minimum = 0.0
-                        max_value = maximum
-
-                    new_mark = st.number_input(
-                        f"{component['type']} Mark "
-                        f"(Maximum: {maximum})",
-                        min_value=float(minimum),
-                        max_value=float(max_value),
-                        value=float(awarded),
-                        step=0.5,
-                        key=f"mark_{ri}_{qi}_{ci}"
-                    )
-
-                    component["awarded"] = new_mark
-
-                    st.write("**Marking Scheme Evidence:**")
-                    display_math(component["evidence"])
-
-                    st.write("**Reason for Awarding Marks:**")
-                    display_math(component["reason"])
-
-                question["total"] = max(
-                    0,
-                    sum(
-                        c["awarded"]
-                        for c in question["components"]
-                    )
-                )
-
-            # Recalculate total after manual adjustments
-
-            result["total"] = sum(
-                q["total"]
-                for q in result["questions"]
-            )
-
-            st.success(
-                f"Updated total: {result['total']} / {possible}"
-            )
-
+            result["total"] = sum(q["total"] for q in questions)
+            pct = result["total"] / result["possible"] * 100 if result["possible"] > 0 else 0
+            with top:
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Total marks", f"{result['total']:g} / {result['possible']:g}")
+                c2.metric("Percentage", f"{pct:.1f}%")
+                c3.metric("Questions marked", len(questions))
+                if result.get("not_detected"):
+                    st.caption("Not detected in this script (left unmarked): "
+                               + ", ".join(result["not_detected"]))
 
 
 def generate_reports(results):
-
-    marks_rows = []
-    detailed_rows = []
+    marks_rows, detailed_rows, summary_rows = [], [], []
 
     for result in results:
-
         if not result["ok"]:
             continue
-
-        for question in result["questions"]:
-
-            question_total = 0
-            question_maximum = 0
-
-            for component in question["components"]:
-
-                awarded = component["awarded"]
-                maximum = component["max"]
-
-                question_total += awarded
-
-                # Penalty components should not increase
-                # the maximum available marks.
-                if component["type"] != "Penalty":
-                    question_maximum += maximum
-
+        for q in result["questions"]:
+            q_total = sum(c["awarded"] for c in q["components"])
+            q_max = sum(c["max"] for c in q["components"] if c["type"] != "Penalty")
+            marks_rows.append({"Student": result["filename"], "Question": qlabel(q),
+                               "Marks Awarded": q_total, "Maximum Marks": q_max})
+            for c in q["components"]:
                 detailed_rows.append({
-                    "Student": result["filename"],
-                    "Question": question["question"],
-                    "Mark Type": component["type"],
-                    "Marks Awarded": awarded,
-                    "Maximum Marks": maximum,
-                    "Evidence": component["evidence"],
-                    "Reason": component["reason"]
-                })
+                    "Student": result["filename"], "Question": qlabel(q), "Mark Type": c["type"],
+                    "Marks Awarded": c["awarded"], "Maximum Marks": c["max"],
+                    "Student Answer": safe_cell(latex_to_text(q["student_answer"])),
+                    "Evidence": safe_cell(latex_to_text(c["evidence"])),
+                    "Reason": safe_cell(latex_to_text(c["reason"]))})
+        summary_rows.append({"Student": result["filename"], "Total": result["total"],
+                             "Possible": result["possible"],
+                             "Percentage": round(result["total"] / result["possible"] * 100, 1)
+                             if result["possible"] else 0})
 
-            marks_rows.append({
-                "Student": result["filename"],
-                "Question": question["question"],
-                "Marks Awarded": question_total,
-                "Maximum Marks": question_maximum
-            })
+    def to_xlsx(sheets):
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            for name, rows in sheets.items():
+                pd.DataFrame(rows).to_excel(writer, index=False, sheet_name=name)
+        return buf.getvalue()
 
-    marks_df = pd.DataFrame(marks_rows)
-    detailed_df = pd.DataFrame(detailed_rows)
-
-    marks_buffer = io.BytesIO()
-    detailed_buffer = io.BytesIO()
-
-    with pd.ExcelWriter(marks_buffer, engine="openpyxl") as writer:
-        marks_df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Marks"
-        )
-
-    with pd.ExcelWriter(detailed_buffer, engine="openpyxl") as writer:
-        detailed_df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Detailed Marking"
-        )
-
-    st.download_button(
-        "Download Marks Report",
-        data=marks_buffer.getvalue(),
-        file_name="cmath_marks_report.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
-
-    st.download_button(
-        "Download Detailed Marking Report",
-        data=detailed_buffer.getvalue(),
-        file_name="cmath_detailed_marking.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
+    xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    st.download_button("Download Marks Report",
+                       data=to_xlsx({"Marks": marks_rows, "Summary": summary_rows}),
+                       file_name="cmath_marks_report.xlsx", mime=xlsx)
+    st.download_button("Download Detailed Marking Report",
+                       data=to_xlsx({"Detailed Marking": detailed_rows, "Summary": summary_rows}),
+                       file_name="cmath_detailed_marking.xlsx", mime=xlsx)
 
 
 # ----------------------------------------
-# APPLICATION ENTRY POINT
+# ENTRY POINT
 # ----------------------------------------
-
-def current_user():
-    token = st.session_state.get("token")
-    if not token:
-        return None
-    user = auth.check_session(token)
-    if not user:      # logged in elsewhere, expired, or account deactivated
-        st.session_state.clear()
-        st.session_state["notice"] = ("You were signed out: your account was opened in another "
-                                      "tab/device, or your session expired.")
-    return user
 
 if st.session_state.get("admin_logged_in"):
     admin_dashboard()
 else:
+    restore_from_cookie()
     user = current_user()
     if user:
         main_page(user)

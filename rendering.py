@@ -55,7 +55,7 @@ def display_math(content):
         st.markdown(text)
         return
 
-    # Case 2: bare LaTeX with no delimiters (what your outputs show)
+    # Case 2: bare LaTeX with no delimiters
     plain = []
 
     def flush():
@@ -73,3 +73,42 @@ def display_math(content):
         else:
             plain.append(line)
     flush()
+
+
+# ---------- plain text for the Excel reports ----------
+_SYMBOLS = {
+    r"\times": "×", r"\cdot": "·", r"\theta": "θ", r"\pi": "π", r"\neq": "≠", r"\ne": "≠",
+    r"\leq": "≤", r"\geq": "≥", r"\le": "≤", r"\ge": "≥", r"\to": "→", r"\rightarrow": "→",
+    r"\Rightarrow": "⇒", r"\infty": "∞", r"\therefore": "∴", r"\pm": "±", r"\circ": "°",
+    r"\Delta": "Δ", r"\delta": "δ", r"\alpha": "α", r"\beta": "β", r"\lim": "lim",
+    r"\left": "", r"\right": "", r"\quad": " ", r"\,": " ",
+}
+
+
+def latex_to_text(s) -> str:
+    """Readable plain-text version of the model's LaTeX (for spreadsheet cells)."""
+    s = repair_control_chars(str(s or ""))
+    prev = None
+    while prev != s:                                   # nested fractions
+        prev = s
+        s = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\sqrt\{([^{}]*)\}", r"√(\1)", s)
+    s = re.sub(r"\\vec\{([^{}]*)\}", "\\1\u20d7", s)
+    s = re.sub(r"\\(?:text|textbf|mathbf|mathrm|hat|bar|overrightarrow)\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\begin\{[bpv]?matrix\}(.*?)\\end\{[bpv]?matrix\}",
+               lambda m: "[" + re.sub(r"\s*&\s*", ", ", re.sub(r"\s*\\\\\s*", "; ", m.group(1))).strip(" ;") + "]",
+               s, flags=re.S)
+    s = re.sub(r"\^\{([^{}]*)\}", lambda m: "^" + (m.group(1) if len(m.group(1)) == 1 else "(" + m.group(1) + ")"), s)
+    s = re.sub(r"_\{([^{}]*)\}", r"_\1", s)
+    for k in sorted(_SYMBOLS, key=len, reverse=True):
+        s = s.replace(k, _SYMBOLS[k])
+    s = re.sub(r"\\[\(\)\[\]]|\$", "", s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"[ \t]+", " ", s).strip()
+
+
+def safe_cell(v):
+    """Stop text from the VLM being executed as an Excel formula."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return " " + v
+    return v
